@@ -1,5 +1,5 @@
 // api/astro.js — Vercel serverless function
-// Real astronomical calculations + proper timezone + full window scanning
+// Real astronomical calculations + proper timezone + adaptive window scanning
 
 const Astronomy = require('astronomy-engine');
 const { find: tzFind } = require('geo-tz');
@@ -8,12 +8,18 @@ const { DateTime } = require('luxon');
 const SIGNS = ['Aries','Taurus','Gemini','Cancer','Leo','Virgo',
                'Libra','Scorpio','Sagittarius','Capricorn','Aquarius','Pisces'];
 const BODIES = ['Sun','Moon','Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune','Pluto'];
-const ASPECTS = [
+
+const ALL_ASPECTS = [
   { name:'conjunction', deg:0,   orb:3 },
   { name:'opposition',  deg:180, orb:3 },
   { name:'square',      deg:90,  orb:3 },
   { name:'trine',       deg:120, orb:3 },
   { name:'sextile',     deg:60,  orb:2 },
+];
+const MAJOR_ASPECTS = [
+  { name:'conjunction', deg:0,   orb:3 },
+  { name:'opposition',  deg:180, orb:3 },
+  { name:'square',      deg:90,  orb:3 },
 ];
 
 // ── Math helpers ──────────────────────────────────────────────────────────────
@@ -81,17 +87,14 @@ async function geocode(location) {
   return { lat: parseFloat(data[0].lat), lon: parseFloat(data[0].lon) };
 }
 
-// ── Natal chart builder ───────────────────────────────────────────────────────
+// ── Natal chart ───────────────────────────────────────────────────────────────
 
 async function buildNatalChart(dob, time, location) {
   const { lat, lon } = await geocode(location);
-
-  // Accurate timezone via coordinates + date
   const tzName = tzFind(lat, lon)[0];
   const [year, month, day] = dob.split('-').map(Number);
   const [hour, min] = time.split(':').map(Number);
-  const localDT = DateTime.fromObject({year,month,day,hour,minute:min}, {zone:tzName});
-  const utcDate = localDT.toUTC().toJSDate();
+  const utcDate = DateTime.fromObject({year,month,day,hour,minute:min},{zone:tzName}).toUTC().toJSDate();
   const jd = 2440587.5 + utcDate.getTime()/86400000;
 
   const obl=calcObliquity(jd), gst=calcGST(jd);
@@ -113,72 +116,138 @@ async function buildNatalChart(dob, time, location) {
   return { planets, asc, mc, cusps, lat, lon, jd };
 }
 
-// ── Window scanner ────────────────────────────────────────────────────────────
-// Scans every day in the window and finds:
-//   - Sign ingresses (planets changing signs)
-//   - Moon position each day
-//   - Exact aspects between transiting planets and natal planets
+// ── Adaptive window scanner ───────────────────────────────────────────────────
+// Automatically adjusts scan resolution, aspect depth, and Moon reporting
+// based on how long the window is — keeps output focused and Vercel fast.
+
+function getWindowConfig(days) {
+  if (days <= 14) {
+    // Weekly / fortnightly: full detail, daily scan
+    return {
+      stepDays:    1,
+      aspects:     ALL_ASPECTS,
+      skipSlowSlow: true,
+      moonMode:    'daily',       // every day
+      label:       'week',
+    };
+  } else if (days <= 60) {
+    // Monthly: every 3 days, all aspects, Moon weekly summary
+    return {
+      stepDays:    3,
+      aspects:     ALL_ASPECTS,
+      skipSlowSlow: true,
+      moonMode:    'weekly',      // one entry per week
+      label:       'month',
+    };
+  } else if (days <= 180) {
+    // Seasonal (up to 6 months): weekly scan, major aspects only
+    return {
+      stepDays:    7,
+      aspects:     MAJOR_ASPECTS,
+      skipSlowSlow: true,
+      moonMode:    'none',        // skip Moon (too many entries)
+      label:       'season',
+    };
+  } else {
+    // Annual+: fortnightly scan, outer-planet major aspects only
+    return {
+      stepDays:    14,
+      aspects:     MAJOR_ASPECTS,
+      skipSlowSlow: true,
+      skipFastTransit: true,      // skip Sun/Moon/Mercury/Venus vs natal
+      moonMode:    'none',
+      label:       'year',
+    };
+  }
+}
 
 function scanWindow(fromStr, toStr, natalPlanets) {
+  const from = new Date(fromStr + 'T12:00:00Z');
+  const to   = new Date(toStr   + 'T12:00:00Z');
+  const days  = Math.round((to - from) / 86400000) + 1;
+  const cfg   = getWindowConfig(days);
+
   const ingresses = [];
   const moonDays  = [];
   const aspects   = [];
 
-  const from = new Date(fromStr + 'T12:00:00Z');
-  const to   = new Date(toStr   + 'T12:00:00Z');
-
-  // Seed previous sign state one day before window
+  // Seed previous sign state
   const seed = new Date(from); seed.setDate(seed.getDate() - 1);
   const prevSign = {};
   for (const b of BODIES) prevSign[b] = signOf(getPlanetLon(b, seed));
 
-  // Track active aspects to avoid duplicate firings
-  const inAspect = {};
+  const inAspect  = {};
+  let   moonWeekStart = null;
+  let   moonWeekSign  = null;
 
   let cur = new Date(from);
   while (cur <= to) {
     const dateStr = cur.toISOString().split('T')[0];
 
-    for (const body of BODIES) {
-      const lon  = getPlanetLon(body, cur);
+    // Always scan daily for ingresses regardless of stepDays
+    // (so we don't miss a sign change between steps)
+    for (const b of BODIES) {
+      const lon  = getPlanetLon(b, cur);
       const sign = signOf(lon);
 
-      // Ingress
-      if (sign !== prevSign[body]) {
-        ingresses.push({ date:dateStr, planet:body, sign:SIGNS[sign] });
-        prevSign[body] = sign;
+      // Ingress detection (always daily)
+      if (sign !== prevSign[b]) {
+        // Skip Moon ingresses for long windows (too noisy)
+        if (!(b === 'Moon' && days > 60)) {
+          ingresses.push({ date:dateStr, planet:b, sign:SIGNS[sign] });
+        }
+        prevSign[b] = sign;
       }
 
-      // Moon daily
-      if (body === 'Moon') {
-        moonDays.push({ date:dateStr, sign:SIGNS[sign], pos:formatPos(lon) });
-      }
-
-      // Aspects to natal planets
-      // Skip slow-transit vs slow-natal (too many long-standing aspects, not useful for weekly)
-      const isSlowTransit = ['Jupiter','Saturn','Uranus','Neptune','Pluto'].includes(body);
-      for (const [nName, nLon] of Object.entries(natalPlanets)) {
-        const isSlowNatal = ['Jupiter','Saturn','Uranus','Neptune','Pluto'].includes(nName);
-        if (isSlowTransit && isSlowNatal) continue;
-
-        for (const asp of ASPECTS) {
-          const diff = aspectDiff(lon, nLon);
-          const key  = `${body}-${nName}-${asp.name}`;
-          const hit  = Math.abs(diff - asp.deg) <= asp.orb;
-
-          if (hit && !inAspect[key]) {
-            aspects.push({ date:dateStr, transit:body, aspect:asp.name, natal:nName });
-            inAspect[key] = true;
-          } else if (!hit && inAspect[key]) {
-            inAspect[key] = false;
+      // Moon tracking
+      if (b === 'Moon') {
+        if (cfg.moonMode === 'daily') {
+          moonDays.push({ date:dateStr, sign:SIGNS[sign], pos:formatPos(lon) });
+        } else if (cfg.moonMode === 'weekly') {
+          // Summarise Moon sign per week — record when sign changes within weekly buckets
+          const week = Math.floor((cur - from) / (7 * 86400000));
+          if (moonWeekSign !== SIGNS[sign]) {
+            moonDays.push({ date:dateStr, sign:SIGNS[sign], pos:formatPos(lon) });
+            moonWeekSign = SIGNS[sign];
           }
         }
       }
     }
+
+    // Aspect scanning — only on step intervals
+    const dayOffset = Math.round((cur - from) / 86400000);
+    if (dayOffset % cfg.stepDays === 0) {
+      for (const body of BODIES) {
+        const isSlowTransit = ['Jupiter','Saturn','Uranus','Neptune','Pluto'].includes(body);
+        const isFastTransit = ['Sun','Moon','Mercury','Venus'].includes(body);
+        if (cfg.skipFastTransit && isFastTransit) continue;
+
+        const lon = getPlanetLon(body, cur);
+
+        for (const [nName, nLon] of Object.entries(natalPlanets)) {
+          const isSlowNatal = ['Jupiter','Saturn','Uranus','Neptune','Pluto'].includes(nName);
+          if (cfg.skipSlowSlow && isSlowTransit && isSlowNatal) continue;
+
+          for (const asp of cfg.aspects) {
+            const diff = aspectDiff(lon, nLon);
+            const key  = `${body}-${nName}-${asp.name}`;
+            const hit  = Math.abs(diff - asp.deg) <= asp.orb;
+
+            if (hit && !inAspect[key]) {
+              aspects.push({ date:dateStr, transit:body, aspect:asp.name, natal:nName });
+              inAspect[key] = true;
+            } else if (!hit && inAspect[key]) {
+              inAspect[key] = false;
+            }
+          }
+        }
+      }
+    }
+
     cur.setDate(cur.getDate() + 1);
   }
 
-  return { ingresses, moonDays, aspects };
+  return { ingresses, moonDays, aspects, days, label: cfg.label };
 }
 
 // ── Format helpers ────────────────────────────────────────────────────────────
@@ -204,20 +273,38 @@ function posBlock(chart) {
   ].join('\n');
 }
 
-function windowBlock(window) {
-  const lines = ['=== PLANETARY EVENTS IN ANALYSIS WINDOW (use these for time-specific readings) ==='];
+function windowBlock(w) {
+  const lines = [
+    `=== PLANETARY EVENTS — ${w.days}-day window (${w.label} resolution) ===`,
+    `Use these for time-specific interpretations. Reference exact dates where relevant.`,
+  ];
 
-  if (window.ingresses.length) {
-    lines.push('\nPLANET SIGN CHANGES (ingresses):');
-    window.ingresses.forEach(i => lines.push(`  ${i.date}: ${i.planet} enters ${i.sign}`));
+  if (w.ingresses.length) {
+    lines.push('\nPLANET SIGN CHANGES:');
+    w.ingresses.forEach(i => lines.push(`  ${i.date}: ${i.planet} enters ${i.sign}`));
   }
 
-  lines.push('\nMOON DAY BY DAY:');
-  window.moonDays.forEach(m => lines.push(`  ${m.date}: Moon in ${m.sign} (${m.pos})`));
+  if (w.moonDays.length) {
+    const heading = w.days <= 14 ? 'MOON DAY BY DAY:' : 'MOON SIGN SHIFTS:';
+    lines.push('\n' + heading);
+    w.moonDays.forEach(m => lines.push(`  ${m.date}: Moon in ${m.sign} (${m.pos})`));
+  }
 
-  if (window.aspects.length) {
-    lines.push('\nKEY ASPECTS (transiting planet to natal planet):');
-    window.aspects.forEach(a => lines.push(`  ${a.date}: Transit ${a.transit} ${a.aspect} natal ${a.natal}`));
+  if (w.aspects.length) {
+    const heading = w.days > 180 ? 'MAJOR OUTER PLANET ASPECTS:' : 'KEY ASPECTS (transit → natal):';
+    lines.push('\n' + heading);
+    w.aspects.forEach(a => lines.push(`  ${a.date}: ${a.transit} ${a.aspect} natal ${a.natal}`));
+  }
+
+  // Guidance for Claude based on window length
+  if (w.days <= 14) {
+    lines.push('\nWrite a day-by-day or day-cluster reading. Reference specific dates.');
+  } else if (w.days <= 60) {
+    lines.push('\nWrite a week-by-week reading. Group events into meaningful phases.');
+  } else if (w.days <= 180) {
+    lines.push('\nWrite a monthly or seasonal reading. Identify 2-3 dominant themes across the period.');
+  } else {
+    lines.push('\nWrite a yearly overview. Identify the 3-4 most significant transits and how they evolve.');
   }
 
   return lines.join('\n');
@@ -275,24 +362,21 @@ module.exports = async function handler(req, res) {
     let natalHint   = '';
 
     if (birthData?.dob && birthData?.time && birthData?.location) {
-      // 1. Build accurate natal chart
       const natal = await buildNatalChart(birthData.dob, birthData.time, birthData.location);
 
-      // 2. Scan the entire analysis window for planetary events
       const natalLons = {};
       for (const [k,v] of Object.entries(natal.planets)) natalLons[k] = v.lon;
 
       const from = dateFrom || new Date().toISOString().split('T')[0];
       const to   = dateTo   || from;
-      const window = scanWindow(from, to, natalLons);
+      const win  = scanWindow(from, to, natalLons);
 
-      // 3. Build the full prefix for Claude
-      prefixBlock = posBlock(natal) + '\n\n' + windowBlock(window);
+      prefixBlock = posBlock(natal) + '\n\n' + windowBlock(win);
       natalHint   = JSON.stringify(natalJSONObj(natal));
     }
 
     const fullPrompt = prefixBlock
-      ? `${prefixBlock}\n\nIMPORTANT: The "natal" object in your JSON MUST be exactly:\n${natalHint}\n\nDo not change any position, sign, degree, or house. Use the planetary events in the window above to write time-specific interpretations — reference specific dates, ingresses, and aspects in your readings.\n\n${prompt}`
+      ? `${prefixBlock}\n\nIMPORTANT: The "natal" object in your JSON MUST be exactly:\n${natalHint}\n\nDo not change any position, sign, degree, or house. Use the planetary events above to write time-specific interpretations.\n\n${prompt}`
       : prompt;
 
     const response = await fetch('https://api.anthropic.com/v1/messages', {
@@ -305,7 +389,7 @@ module.exports = async function handler(req, res) {
       body: JSON.stringify({
         model: 'claude-sonnet-4-20250514',
         max_tokens: 4000,
-        system: system || 'You are an expert astrologer. Natal positions are pre-calculated — copy them exactly into the natal JSON object. Use the planetary events list to write time-specific readings that reference exact dates and aspects. Output ONLY valid raw JSON.',
+        system: system || 'You are an expert astrologer. Natal positions are pre-calculated — copy them exactly into the natal JSON object without changes. Use the planetary events list to write time-specific readings. Scale the reading style to the window length as instructed. Output ONLY valid raw JSON.',
         messages: [{ role:'user', content:fullPrompt }],
       }),
     });
