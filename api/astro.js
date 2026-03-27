@@ -1,9 +1,9 @@
 // api/astro.js — Vercel serverless function
-// Calculates accurate planetary positions server-side, then passes to Claude for interpretation only.
+// Real astronomical calculations + proper timezone handling for accurate Rising sign
 
 const Astronomy = require('astronomy-engine');
-
-// ── Constants ────────────────────────────────────────────────────────────────
+const { find: tzFind } = require('geo-tz');
+const { DateTime } = require('luxon');
 
 const SIGNS = ['Aries','Taurus','Gemini','Cancer','Leo','Virgo',
                'Libra','Scorpio','Sagittarius','Capricorn','Aquarius','Pisces'];
@@ -31,9 +31,8 @@ function getHouseNum(lon, cusps) {
 
 function calcGST(jd) {
   const T = (jd - 2451545.0) / 36525;
-  const gst = 280.46061837 + 360.98564736629 * (jd - 2451545.0)
-    + 0.000387933 * T * T - T * T * T / 38710000;
-  return normDeg(gst);
+  return normDeg(280.46061837 + 360.98564736629 * (jd - 2451545.0)
+    + 0.000387933 * T * T - T * T * T / 38710000);
 }
 
 function calcObliquity(jd) {
@@ -44,9 +43,7 @@ function calcObliquity(jd) {
 function calcASC(lstDeg, latDeg, oblDeg) {
   const D = Math.PI / 180;
   const ramc = lstDeg * D, lat = latDeg * D, obl = oblDeg * D;
-  const y = -Math.cos(ramc);
-  const x = Math.sin(obl) * Math.tan(lat) + Math.cos(obl) * Math.sin(ramc);
-  return normDeg(Math.atan2(y, x) / D);
+  return normDeg(Math.atan2(-Math.cos(ramc), Math.sin(obl) * Math.tan(lat) + Math.cos(obl) * Math.sin(ramc)) / D);
 }
 
 function calcMC(lstDeg, oblDeg) {
@@ -65,14 +62,11 @@ function calcNorthNode(jd) {
 
 function getPlanetLon(bodyName, date) {
   const vec = Astronomy.GeoVector(bodyName, date, false);
-  const ecl = Astronomy.Ecliptic(vec);
-  return normDeg(ecl.elon);
+  return normDeg(Astronomy.Ecliptic(vec).elon);
 }
 
 function getMoonLon(date) {
-  const moonVec = Astronomy.GeoMoon(date);
-  const ecl = Astronomy.Ecliptic(moonVec);
-  return normDeg(ecl.elon);
+  return normDeg(Astronomy.Ecliptic(Astronomy.GeoMoon(date)).elon);
 }
 
 // ── Geocoding ─────────────────────────────────────────────────────────────────
@@ -85,30 +79,37 @@ async function geocode(location) {
   return { lat: parseFloat(data[0].lat), lon: parseFloat(data[0].lon) };
 }
 
-// ── Build chart ───────────────────────────────────────────────────────────────
+// ── Core chart builder ────────────────────────────────────────────────────────
 
 async function buildChart(dob, time, location) {
   const { lat, lon } = await geocode(location);
 
-  // Estimate UTC offset from longitude
-  const utcOffset = Math.round(lon / 15);
+  // ── Accurate timezone lookup using coordinates + birth date ──────────────
+  // geo-tz gives us the IANA timezone string (e.g. "America/Chicago")
+  // Luxon then resolves the exact UTC offset including DST for that date
+  const tzName = tzFind(lat, lon)[0];
   const [year, month, day] = dob.split('-').map(Number);
   const [hour, min] = time.split(':').map(Number);
-  let utcH = (hour + min / 60) - utcOffset;
-  let utcDay = day;
-  if (utcH < 0) { utcH += 24; utcDay -= 1; }
-  if (utcH >= 24) { utcH -= 24; utcDay += 1; }
 
-  const utcDate = new Date(Date.UTC(year, month - 1, utcDay, Math.floor(utcH), Math.round((utcH % 1) * 60)));
+  // Build local datetime in the correct timezone, convert to UTC
+  const localDT = DateTime.fromObject(
+    { year, month, day, hour, minute: min },
+    { zone: tzName }
+  );
+  const utcDT = localDT.toUTC();
+  const utcDate = utcDT.toJSDate();
+
   const jd = 2440587.5 + utcDate.getTime() / 86400000;
 
-  const obl = calcObliquity(jd);
-  const gst = calcGST(jd);
-  const lst = normDeg(gst + lon);
-  const asc = calcASC(lst, lat, obl);
-  const mc  = calcMC(lst, obl);
+  // House calculations
+  const obl   = calcObliquity(jd);
+  const gst   = calcGST(jd);
+  const lst   = normDeg(gst + lon);
+  const asc   = calcASC(lst, lat, obl);
+  const mc    = calcMC(lst, obl);
   const cusps = buildHouseCusps(asc);
 
+  // Planets
   const bodies = ['Sun','Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune','Pluto'];
   const planets = {};
   for (const name of bodies) {
@@ -121,17 +122,17 @@ async function buildChart(dob, time, location) {
   planets['NorthNode'] = { lon: nnl, house: getHouseNum(nnl, cusps), label: formatPos(nnl) };
   planets['SouthNode'] = { lon: snl, house: getHouseNum(snl, cusps), label: formatPos(snl) };
 
-  return { planets, asc, mc, cusps, lat, lon, jd };
+  return { planets, asc, mc, cusps, lat, lon, jd, tzName };
 }
 
 async function buildTransitChart(dateStr, lat, lon, natalCusps) {
   const date = new Date(dateStr + 'T12:00:00Z');
-  const jd = 2440587.5 + date.getTime() / 86400000;
-  const obl = calcObliquity(jd);
-  const gst = calcGST(jd);
-  const lst = normDeg(gst + lon);
-  const asc = calcASC(lst, lat, obl);
-  const mc  = calcMC(lst, obl);
+  const jd   = 2440587.5 + date.getTime() / 86400000;
+  const obl  = calcObliquity(jd);
+  const gst  = calcGST(jd);
+  const lst  = normDeg(gst + lon);
+  const asc  = calcASC(lst, lat, obl);
+  const mc   = calcMC(lst, obl);
 
   const bodies = ['Sun','Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune','Pluto'];
   const planets = {};
@@ -148,12 +149,12 @@ async function buildTransitChart(dateStr, lat, lon, natalCusps) {
   return { planets, asc, mc };
 }
 
-// ── Format for Claude prompt ──────────────────────────────────────────────────
+// ── Format helpers ────────────────────────────────────────────────────────────
 
 function posBlock(title, chart) {
   const { planets: p, asc, mc } = chart;
   return [
-    `=== ${title} (pre-calculated — copy exactly into JSON, do not change) ===`,
+    `=== ${title} (pre-calculated — copy exactly into JSON) ===`,
     `Rising (ASC): ${formatPos(asc)}`,
     `Midheaven (MC): ${formatPos(mc)}`,
     `Sun: ${p.Sun.label} · House ${p.Sun.house}`,
@@ -221,7 +222,7 @@ module.exports = async function handler(req, res) {
     const { prompt, system, birthData, transitDate } = req.body;
 
     let prefixBlock = '';
-    let natalHint = '';
+    let natalHint   = '';
 
     if (birthData?.dob && birthData?.time && birthData?.location) {
       const natal = await buildChart(birthData.dob, birthData.time, birthData.location);
@@ -229,15 +230,15 @@ module.exports = async function handler(req, res) {
       let transitSection = '';
       if (transitDate) {
         const transit = await buildTransitChart(transitDate, natal.lat, natal.lon, natal.cusps);
-        transitSection = '\n\n' + posBlock('TRANSIT POSITIONS (house placements are in natal houses)', transit);
+        transitSection = '\n\n' + posBlock('TRANSIT POSITIONS (house placements use natal houses)', transit);
       }
 
       prefixBlock = posBlock('NATAL POSITIONS', natal) + transitSection;
-      natalHint = JSON.stringify(natalJSON(natal));
+      natalHint   = JSON.stringify(natalJSON(natal));
     }
 
     const fullPrompt = prefixBlock
-      ? `${prefixBlock}\n\nThe "natal" object in your JSON response MUST be exactly:\n${natalHint}\n\nDo not alter any position, sign, degree, or house number from the above. Your only job is to write compelling interpretations.\n\n${prompt}`
+      ? `${prefixBlock}\n\nThe "natal" object in your JSON MUST be exactly:\n${natalHint}\n\nDo not change any position, sign, degree, or house number. Your only job is writing the interpretations.\n\n${prompt}`
       : prompt;
 
     const response = await fetch('https://api.anthropic.com/v1/messages', {
@@ -250,7 +251,7 @@ module.exports = async function handler(req, res) {
       body: JSON.stringify({
         model: 'claude-sonnet-4-20250514',
         max_tokens: 4000,
-        system: system || 'You are an expert astrologer. Planetary positions are pre-calculated and provided — copy them exactly into the natal object. Do not recalculate. Your only job is writing the interpretations. Output ONLY valid raw JSON.',
+        system: system || 'You are an expert astrologer. Planetary positions are pre-calculated and provided — copy them exactly into the natal object. Do not recalculate anything. Your only job is writing interpretations. Output ONLY valid raw JSON.',
         messages: [{ role: 'user', content: fullPrompt }],
       }),
     });
@@ -260,7 +261,7 @@ module.exports = async function handler(req, res) {
     return res.status(200).json(data);
 
   } catch (err) {
-    console.error('Handler error:', err.message);
+    console.error('Handler error:', err.message, err.stack);
     return res.status(500).json({ error: err.message || 'Internal server error' });
   }
 };
