@@ -459,7 +459,9 @@ Include ${sectionCount} sections, each 3-5 sentences, specific not generic.`;
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt,
-        system: 'You are an expert astrologer. Calculate positions accurately. Write specific, substantive readings—not generic horoscope copy. Output ONLY valid raw JSON, nothing else.'
+        system: 'You are an expert astrologer. Planetary positions are pre-calculated and provided — copy them exactly into the natal object. Your only job is writing interpretations. Output ONLY valid raw JSON.',
+        birthData: { dob, time, location },
+        transitDate: dateTo,
       })
     });
 
