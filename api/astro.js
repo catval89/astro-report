@@ -43,7 +43,7 @@ function calcObliquity(jd) {
 function calcASC(lstDeg, latDeg, oblDeg) {
   const D = Math.PI / 180;
   const ramc = lstDeg * D, lat = latDeg * D, obl = oblDeg * D;
-  return normDeg(Math.atan2(-Math.cos(ramc), Math.sin(obl) * Math.tan(lat) + Math.cos(obl) * Math.sin(ramc)) / D);
+  return normDeg(Math.atan2(-Math.cos(ramc), Math.sin(obl) * Math.tan(lat) + Math.cos(obl) * Math.sin(ramc)) / D + 180);
 }
 
 function calcMC(lstDeg, oblDeg) {
