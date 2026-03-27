@@ -1,5 +1,7 @@
 {
   "dependencies": {
-    "astronomy-engine": "^2.1.19"
+    "astronomy-engine": "^2.1.19",
+    "geo-tz": "^7.0.7",
+    "luxon": "^3.4.4"
   }
 }
