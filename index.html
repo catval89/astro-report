@@ -459,9 +459,10 @@ Include ${sectionCount} sections, each 3-5 sentences, specific not generic.`;
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt,
-        system: 'You are an expert astrologer. Planetary positions are pre-calculated and provided — copy them exactly into the natal object. Your only job is writing interpretations. Output ONLY valid raw JSON.',
+        system: 'You are an expert astrologer. Natal positions are pre-calculated — copy them exactly into the natal JSON object. Use the planetary events list to write time-specific readings that reference exact dates and aspects. Output ONLY valid raw JSON.',
         birthData: { dob, time, location },
-        transitDate: dateTo,
+        dateFrom,
+        dateTo,
       })
     });
 
