@@ -387,7 +387,7 @@ module.exports = async function handler(req, res) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-20250514',
+        model: 'claude-sonnet-4-6',
         max_tokens: 4000,
         system: system || 'You are an expert astrologer. Natal positions are pre-calculated — copy them exactly into the natal JSON object without changes. Use the planetary events list to write time-specific readings. Scale the reading style to the window length as instructed. Output ONLY valid raw JSON.',
         messages: [{ role:'user', content:fullPrompt }],
